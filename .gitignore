@@ -1,0 +1,40 @@
+# Swift Package Manager build & cache
+.build/
+.swiftpm/
+
+# App bundle & release artifacts
+dist/
+*.app/
+*.dmg
+*.pkg
+*.iconset/
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# JetBrains (PyCharm / IntelliJ) & VS Code
+.idea/
+*.iml
+.vscode/
+
+# macOS system files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Secrets, local env & logs (safety net)
+.env
+.env.*
+secrets.json
+*.log
+*.ips

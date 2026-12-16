@@ -1,0 +1,317 @@
+import AppKit
+import Foundation
+
+enum LLMError: LocalizedError {
+    case missingAPIKey
+    case invalidURL(String)
+    case imageEncodingFailed
+    case httpError(statusCode: Int, message: String)
+    case emptyResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .missingAPIKey:
+            return "尚未配置大模型 API Key。请点击右上角「设置」或菜单栏「偏好设置」填入 API Key（本地 Ollama 可随便填一个占位字符，如 ollama）。"
+        case .invalidURL(let raw):
+            return "无效的 API 地址：\(raw)"
+        case .imageEncodingFailed:
+            return "图片编码失败，无法发送给视觉模型。"
+        case .httpError(let statusCode, let message):
+            return "API 请求失败 (HTTP \(statusCode))：\(message)"
+        case .emptyResponse:
+            return "模型返回了空内容，请检查模型名称是否正确。"
+        }
+    }
+}
+
+struct LLMRequestConfig {
+    let baseURL: String
+    let apiKey: String
+    let model: String
+}
+
+final class LLMClient {
+    static let shared = LLMClient()
+    private init() {}
+
+    func chatEndpointURL(from baseURL: String) throws -> URL {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LLMError.invalidURL(baseURL)
+        }
+        let cleaned = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        let finalString: String
+        if cleaned.hasSuffix("/chat/completions") {
+            finalString = cleaned
+        } else {
+            finalString = cleaned + "/chat/completions"
+        }
+        guard let url = URL(string: finalString), url.scheme != nil, url.host != nil else {
+            throw LLMError.invalidURL(finalString)
+        }
+        return url
+    }
+
+    func modelsEndpointURL(from baseURL: String) throws -> URL {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LLMError.invalidURL(baseURL)
+        }
+        var cleaned = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        if cleaned.hasSuffix("/chat/completions") {
+            cleaned = String(cleaned.dropLast("/chat/completions".count))
+        }
+        let finalString = cleaned.hasSuffix("/models") ? cleaned : cleaned + "/models"
+        guard let url = URL(string: finalString), url.scheme != nil, url.host != nil else {
+            throw LLMError.invalidURL(finalString)
+        }
+        return url
+    }
+
+    func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLocal = baseURL.contains("localhost") || baseURL.contains("127.0.0.1")
+        if key.isEmpty && !isLocal {
+            throw LLMError.missingAPIKey
+        }
+
+        let url = try modelsEndpointURL(from: baseURL)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw LLMError.emptyResponse
+        }
+        if !(200...299).contains(http.statusCode) {
+            let message = extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw LLMError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LLMError.emptyResponse
+        }
+
+        var ids: [String] = []
+        if let list = obj["data"] as? [[String: Any]] {
+            ids = list.compactMap { $0["id"] as? String }
+        } else if let list = obj["models"] as? [[String: Any]] {
+            ids = list.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+        }
+
+        let normalized = ids
+            .map { id -> String in
+                if id.hasPrefix("models/") {
+                    return String(id.dropFirst("models/".count))
+                }
+                return id
+            }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let uniqueSorted = Array(Set(normalized)).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        if uniqueSorted.isEmpty {
+            throw LLMError.emptyResponse
+        }
+        return uniqueSorted
+    }
+
+    func streamVisionChat(
+        config: LLMRequestConfig,
+        image: NSImage,
+        prompt: String,
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        guard let dataURL = ImageExportHelper.jpegBase64ForLLM(from: image) else {
+            throw LLMError.imageEncodingFailed
+        }
+
+        let messages: [[String: Any]] = [
+            [
+                "role": "user",
+                "content": [
+                    [
+                        "type": "text",
+                        "text": prompt
+                    ],
+                    [
+                        "type": "image_url",
+                        "image_url": [
+                            "url": dataURL
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
+    }
+
+    func streamTextChat(
+        config: LLMRequestConfig,
+        systemPrompt: String? = nil,
+        userText: String,
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        var messages: [[String: Any]] = []
+        if let systemPrompt, !systemPrompt.isEmpty {
+            messages.append(["role": "system", "content": systemPrompt])
+        }
+        messages.append(["role": "user", "content": userText])
+        return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
+    }
+
+    func testConnection(config: LLMRequestConfig) async throws -> String {
+        var full = ""
+        full = try await streamTextChat(
+            config: config,
+            userText: "Reply with just: OK",
+            onChunk: { _ in }
+        )
+        return full.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func streamCompletion(
+        config: LLMRequestConfig,
+        messages: [[String: Any]],
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLocalOllama = config.baseURL.contains("localhost") || config.baseURL.contains("127.0.0.1")
+        if key.isEmpty && !isLocalOllama {
+            throw LLMError.missingAPIKey
+        }
+
+        let url = try chatEndpointURL(from: config.baseURL)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        let body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+            "messages": messages,
+            "stream": true,
+            "temperature": 0.2
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw LLMError.emptyResponse
+        }
+
+        if !(200...299).contains(http.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count > 16384 { break }
+            }
+            let message = extractErrorMessage(from: errorBody) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw LLMError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("application/json") && !contentType.contains("text/event-stream") {
+            var jsonData = Data()
+            for try await byte in bytes {
+                jsonData.append(byte)
+            }
+            if let text = extractNonStreamContent(from: jsonData), !text.isEmpty {
+                await onChunk(text)
+                return text
+            }
+            throw LLMError.emptyResponse
+        }
+
+        var accumulated = ""
+        for try await rawLine in bytes.lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            // Handle SSE data lines
+            if line.hasPrefix("data:") {
+                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payload == "[DONE]" { break }
+                if let delta = extractDeltaContent(from: payload), !delta.isEmpty {
+                    accumulated += delta
+                    await onChunk(delta)
+                }
+            } else if line.hasPrefix("{") {
+                // Fallback if a proxy returns single JSON line despite stream=true
+                if let data = line.data(using: .utf8),
+                   let full = extractNonStreamContent(from: data), !full.isEmpty {
+                    accumulated += full
+                    await onChunk(full)
+                }
+            }
+        }
+
+        if accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw LLMError.emptyResponse
+        }
+        return accumulated
+    }
+
+    private func extractDeltaContent(from jsonString: String) -> String? {
+        guard let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let first = choices.first else {
+            return nil
+        }
+
+        if let delta = first["delta"] as? [String: Any] {
+            if let content = delta["content"] as? String {
+                return content
+            }
+        }
+        if let message = first["message"] as? [String: Any],
+           let content = message["content"] as? String {
+            return content
+        }
+        return nil
+    }
+
+    private func extractNonStreamContent(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let message = first["message"] as? [String: Any] else {
+            return nil
+        }
+        return message["content"] as? String
+    }
+
+    private func extractErrorMessage(from data: Data) -> String? {
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            if let obj = json as? [String: Any] {
+                if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
+                    return msg
+                }
+                if let msg = obj["message"] as? String {
+                    return msg
+                }
+            } else if let arr = json as? [[String: Any]], let first = arr.first {
+                if let err = first["error"] as? [String: Any], let msg = err["message"] as? String {
+                    return msg
+                }
+                if let msg = first["message"] as? String {
+                    return msg
+                }
+            }
+        }
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
