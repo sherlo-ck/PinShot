@@ -58,6 +58,9 @@ final class RecordingCoordinator {
     private var hudWindow: NSPanel?
     private let hudState = RecordingHUDState()
     private var timer: Timer?
+    private var startTask: Task<Void, Never>?
+    private var isStartingEngine = false
+    private var cancelRequestedDuringStart = false
 
     private(set) var isSelecting = false
     private(set) var isRecording = false
@@ -93,17 +96,18 @@ final class RecordingCoordinator {
 
         let win = RecordKeyWindow(
             contentRect: screen.frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         win.setFrame(screen.frame, display: true)
         win.isReleasedWhenClosed = false
-        win.level = .screenSaver
+        win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 50)
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.hidesOnDeactivate = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         win.acceptsMouseMovedEvents = true
 
         let canvas = RecordingSelectionCanvasView(
@@ -125,8 +129,8 @@ final class RecordingCoordinator {
         self.selectionWindow = win
         self.selectionCanvas = canvas
 
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        win.orderFrontRegardless()
+        win.makeKey()
         win.makeFirstResponder(canvas)
     }
 
@@ -147,14 +151,21 @@ final class RecordingCoordinator {
 
     func stopAndFinish() {
         guard isRecording, !hudState.isFinalizing else { return }
+        if isStartingEngine {
+            cancelRequestedDuringStart = true
+            hudState.isFinalizing = true
+            hudState.statusNote = "正在取消启动..."
+            return
+        }
         hudState.isFinalizing = true
         hudState.statusNote = "正在合成混音..."
         timer?.invalidate()
         timer = nil
 
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let url = try await engine.stopRecording(discard: false)
+                let url = try await self.engine.stopRecording(discard: false)
                 self.teardownRecordingUI()
                 if let url {
                     self.onRecordingFinished?(url)
@@ -168,13 +179,40 @@ final class RecordingCoordinator {
 
     func discardRecording() {
         guard isRecording else { return }
+        if isStartingEngine {
+            cancelRequestedDuringStart = true
+            hudState.isFinalizing = true
+            return
+        }
         hudState.isFinalizing = true
         timer?.invalidate()
         timer = nil
 
-        Task { @MainActor in
-            _ = try? await engine.stopRecording(discard: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.engine.stopRecording(discard: true)
             self.teardownRecordingUI()
+        }
+    }
+
+    func stopBeforeTerminate(completion: @escaping () -> Void) {
+        guard isRecording else {
+            completion()
+            return
+        }
+        if isStartingEngine {
+            cancelRequestedDuringStart = true
+            teardownRecordingUI()
+            completion()
+            return
+        }
+        hudState.isFinalizing = true
+        timer?.invalidate()
+        timer = nil
+        Task { @MainActor [weak self] in
+            _ = try? await self?.engine.stopRecording(discard: false)
+            self?.teardownRecordingUI()
+            completion()
         }
     }
 
@@ -231,25 +269,43 @@ final class RecordingCoordinator {
 
         engine.onStreamError = { [weak self] error in
             Task { @MainActor in
-                guard let self, self.isRecording else { return }
+                guard let self, self.isRecording, !self.hudState.isFinalizing else { return }
+                self.hudState.isFinalizing = true
+                _ = try? await self.engine.stopRecording(discard: false)
                 self.teardownRecordingUI()
                 self.showAlert(title: "录屏中断", message: error.localizedDescription)
             }
         }
 
         onStateChanged?(true, hudState.formattedTime)
+        isStartingEngine = true
+        cancelRequestedDuringStart = false
 
-        Task { @MainActor in
+        startTask?.cancel()
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let result = try await engine.startRecording(config: config, excludedWindowNumbers: excludedIDs)
+                let result = try await self.engine.startRecording(config: config, excludedWindowNumbers: excludedIDs)
+                self.isStartingEngine = false
+                if self.cancelRequestedDuringStart {
+                    self.cancelRequestedDuringStart = false
+                    _ = try? await self.engine.stopRecording(discard: true)
+                    self.teardownRecordingUI()
+                    return
+                }
                 if config.recordMicrophone && !result.micActive {
                     self.hudState.micEnabled = false
                     self.hudState.statusNote = "未获麦克风权限，仅录制画面与系统音"
                 }
                 self.startTimer()
             } catch {
+                self.isStartingEngine = false
+                let wasCancelled = self.cancelRequestedDuringStart
+                self.cancelRequestedDuringStart = false
                 self.teardownRecordingUI()
-                self.showAlert(title: "无法启动录屏", message: error.localizedDescription)
+                if !wasCancelled {
+                    self.showAlert(title: "无法启动录屏", message: error.localizedDescription)
+                }
             }
         }
     }
@@ -306,12 +362,12 @@ final class RecordingCoordinator {
         )
         win.setFrame(frame, display: true)
         win.isReleasedWhenClosed = false
-        win.level = .floating
+        win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 20)
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
         win.ignoresMouseEvents = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         win.contentView = RecordingDashedBorderView(frame: CGRect(origin: .zero, size: frame.size))
         return win
     }
@@ -346,12 +402,12 @@ final class RecordingCoordinator {
             defer: false
         )
         panel.isReleasedWhenClosed = false
-        panel.level = .statusBar
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 25)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.contentView = host
         return panel
@@ -376,9 +432,9 @@ final class RecordingCoordinator {
     }
 }
 
-private final class RecordKeyWindow: NSWindow {
+private final class RecordKeyWindow: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 private final class RecordHUDPanel: NSPanel {

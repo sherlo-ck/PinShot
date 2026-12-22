@@ -18,8 +18,9 @@ final class CaptureOverlayController {
     private var canvasView: OverlayCanvasView?
     private var capturedScreen: CapturedScreen?
     private var onComplete: ((CaptureResultAction) -> Void)?
+    private var captureTask: Task<Void, Never>?
 
-    var isCapturing: Bool { window != nil }
+    var isCapturing: Bool { window != nil || captureTask != nil }
 
     func beginCapture(quickAction: CaptureQuickAction, onComplete: @escaping (CaptureResultAction) -> Void) {
         if isCapturing {
@@ -27,18 +28,29 @@ final class CaptureOverlayController {
         }
         self.onComplete = onComplete
 
-        Task { @MainActor in
+        captureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.captureTask = nil }
             do {
                 let captured = try await ScreenCaptureService.shared.captureCurrentScreen()
+                guard !Task.isCancelled else { return }
                 self.presentOverlay(with: captured, quickAction: quickAction)
             } catch {
+                guard !Task.isCancelled else { return }
                 self.onComplete = nil
                 self.showCaptureErrorAlert(error)
             }
         }
     }
 
+    func cancelIfActive() {
+        guard isCapturing else { return }
+        cancel()
+    }
+
     func cancel() {
+        captureTask?.cancel()
+        captureTask = nil
         closeOverlay()
         let completion = onComplete
         onComplete = nil
@@ -51,17 +63,18 @@ final class CaptureOverlayController {
         let screen = captured.screen
         let overlayWindow = OverlayWindow(
             contentRect: screen.frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         overlayWindow.setFrame(screen.frame, display: true)
         overlayWindow.isReleasedWhenClosed = false
-        overlayWindow.level = .screenSaver
+        overlayWindow.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 50)
         overlayWindow.isOpaque = true
         overlayWindow.hasShadow = false
+        overlayWindow.hidesOnDeactivate = false
         overlayWindow.backgroundColor = .black
-        overlayWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        overlayWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         overlayWindow.ignoresMouseEvents = false
         overlayWindow.acceptsMouseMovedEvents = true
 
@@ -84,8 +97,8 @@ final class CaptureOverlayController {
         self.window = overlayWindow
         self.canvasView = canvas
 
-        NSApp.activate(ignoringOtherApps: true)
-        overlayWindow.makeKeyAndOrderFront(nil)
+        overlayWindow.orderFrontRegardless()
+        overlayWindow.makeKey()
         overlayWindow.makeFirstResponder(canvas)
     }
 
@@ -126,9 +139,9 @@ final class CaptureOverlayController {
     }
 }
 
-private final class OverlayWindow: NSWindow {
+private final class OverlayWindow: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 private enum ResizeHandle: CaseIterable {
@@ -532,6 +545,9 @@ private final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTextField = field
         activeTextOrigin = point
         resizeActiveTextField()
+        // Activate app briefly while typing text annotation so macOS Chinese IME candidates display properly
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKey()
         window?.makeFirstResponder(field)
     }
 
@@ -842,6 +858,10 @@ private final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         // Return / Enter
         if event.keyCode == 36 || event.keyCode == 76 {
+            if activeTextField != nil {
+                commitActiveTextIfNeeded()
+                return
+            }
             if selectionRect != nil {
                 finishWithAction(.copy)
             }

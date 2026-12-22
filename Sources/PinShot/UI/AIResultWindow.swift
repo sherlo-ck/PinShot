@@ -24,9 +24,13 @@ final class AIResultViewModel: ObservableObject {
     @Published var statusBadge: String = ""
     @Published var copiedFeedback: Bool = false
     @Published var showPreview: Bool = true
+    @Published var isAlwaysOnTop: Bool = true {
+        didSet { onAlwaysOnTopChanged?(isAlwaysOnTop) }
+    }
 
     var onOpenSettings: (() -> Void)?
     var onPinImage: ((NSImage) -> Void)?
+    var onAlwaysOnTopChanged: ((Bool) -> Void)?
 
     private var activeTask: Task<Void, Never>?
 
@@ -49,25 +53,28 @@ final class AIResultViewModel: ObservableObject {
         let settings = AppSettings.shared
         let image = self.image
 
-        activeTask = Task { @MainActor in
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                switch mode {
+                switch self.mode {
                 case .ocr:
-                    try await performOCR(image: image, settings: settings)
-                    if settings.copyOCRAfterCapture, !resultText.isEmpty {
-                        copyResult()
+                    try await self.performOCR(image: image, settings: settings)
+                    if settings.copyOCRAfterCapture, !self.resultText.isEmpty {
+                        self.copyResult()
                     }
                 case .translate:
-                    try await performTranslate(image: image, settings: settings)
+                    try await self.performTranslate(image: image, settings: settings)
                 case .ask:
-                    try await performAsk(image: image, settings: settings)
+                    try await self.performAsk(image: image, settings: settings)
                 }
-            } catch is CancellationError {
-                // Ignore cancelled task
             } catch {
-                self.errorMessage = error.localizedDescription
+                if !LLMClient.isCancellationError(error) {
+                    self.errorMessage = error.localizedDescription
+                }
             }
-            self.isLoading = false
+            if !Task.isCancelled {
+                self.isLoading = false
+            }
         }
     }
 
@@ -138,14 +145,15 @@ final class AIResultViewModel: ObservableObject {
             }
 
         case .ocrThenTextLLM:
-            statusBadge = "Vision OCR → \(settings.textModel)"
+            let model = LLMClient.effectiveTextModel(textModel: settings.textModel, visionModel: settings.visionModel)
+            statusBadge = "Vision OCR → \(model)"
             let extracted = try await LocalOCRService.shared.recognizeText(from: image)
             sourceOCRText = extracted
             let systemPrompt = "你是一个专业、精准的翻译助手。\(langInstruction) 直接输出译文，保留原有换行和结构，不要添加多余解释。"
             let config = LLMRequestConfig(
                 baseURL: settings.baseURL,
                 apiKey: settings.apiKey,
-                model: settings.textModel
+                model: model
             )
             _ = try await LLMClient.shared.streamTextChat(
                 config: config,
@@ -178,7 +186,6 @@ final class AIResultViewModel: ObservableObject {
 
 struct AIResultView: View {
     @ObservedObject var viewModel: AIResultViewModel
-    @Binding var isAlwaysOnTop: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -212,12 +219,12 @@ struct AIResultView: View {
                 .buttonStyle(.borderless)
                 .help("显示/隐藏截图预览")
 
-                Button(action: { isAlwaysOnTop.toggle() }) {
-                    Image(systemName: isAlwaysOnTop ? "pin.fill" : "pin")
-                        .foregroundColor(isAlwaysOnTop ? .accentColor : .secondary)
+                Button(action: { viewModel.isAlwaysOnTop.toggle() }) {
+                    Image(systemName: viewModel.isAlwaysOnTop ? "pin.fill" : "pin")
+                        .foregroundColor(viewModel.isAlwaysOnTop ? .accentColor : .secondary)
                 }
                 .buttonStyle(.borderless)
-                .help(isAlwaysOnTop ? "取消置顶" : "窗口置顶")
+                .help(viewModel.isAlwaysOnTop ? "取消置顶" : "窗口置顶")
 
                 Button(action: { viewModel.onOpenSettings?() }) {
                     Image(systemName: "gearshape")
@@ -427,11 +434,6 @@ struct AIResultView: View {
 final class AIResultWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let viewModel: AIResultViewModel
-    private var isAlwaysOnTop: Bool = true {
-        didSet {
-            window?.level = isAlwaysOnTop ? .floating : .normal
-        }
-    }
 
     var onClosed: (() -> Void)?
 
@@ -445,14 +447,13 @@ final class AIResultWindowController: NSObject, NSWindowDelegate {
         super.init()
         viewModel.onOpenSettings = onOpenSettings
         viewModel.onPinImage = onPinImage
+        viewModel.onAlwaysOnTopChanged = { [weak self] onTop in
+            self?.window?.level = onTop ? .floating : .normal
+        }
     }
 
     func showAndRun() {
-        let binding = Binding<Bool>(
-            get: { [weak self] in self?.isAlwaysOnTop ?? true },
-            set: { [weak self] newValue in self?.isAlwaysOnTop = newValue }
-        )
-        let rootView = AIResultView(viewModel: viewModel, isAlwaysOnTop: binding)
+        let rootView = AIResultView(viewModel: viewModel)
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(contentViewController: hosting)

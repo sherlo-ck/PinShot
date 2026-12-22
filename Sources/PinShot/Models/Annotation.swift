@@ -151,7 +151,8 @@ struct AnnotationRenderer {
                 ).integral
                 let imageBounds = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
                 let clamped = pixelRect.intersection(imageBounds)
-                if !clamped.isNull, let cropped = baseImage.cropping(to: clamped),
+                if !clamped.isNull, clamped.width >= 1, clamped.height >= 1,
+                   let cropped = baseImage.cropping(to: clamped),
                    let pixelated = pixelate(image: cropped, scale: max(4, blockSize * scale)) {
                     let drawRect = CGRect(
                         x: clamped.minX / scale - offset.x,
@@ -263,7 +264,8 @@ struct AnnotationRenderer {
         ).integral
         let imageBounds = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
         let clampedCrop = pixelCrop.intersection(imageBounds)
-        guard !clampedCrop.isNull, let croppedCG = baseImage.cropping(to: clampedCrop) else { return nil }
+        guard !clampedCrop.isNull, clampedCrop.width >= 1, clampedCrop.height >= 1,
+              let croppedCG = baseImage.cropping(to: clampedCrop) else { return nil }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(

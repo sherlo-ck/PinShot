@@ -124,7 +124,8 @@ final class VideoStudioViewModel: ObservableObject {
         let currentPlan = editPlan
         let url = sourceURL
 
-        activeAITask = Task { @MainActor in
+        activeAITask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
                 let sampleTime = min(max(0, currentMeta.duration * 0.2), max(0, currentMeta.duration - 0.1))
                 let frames = await VideoProcessorService.shared.extractSampleFrames(url: url, times: [sampleTime], maxDimension: 1024)
@@ -140,13 +141,17 @@ final class VideoStudioViewModel: ObservableObject {
                 )
                 self.editPlan = updatedPlan
                 self.aiPlanStatus = updatedPlan.aiExplanation ?? "已生成剪辑计划，点击下方「渲染导出」即可生效"
-            } catch is CancellationError {
-                self.aiPlanStatus = nil
             } catch {
-                self.aiPlanError = error.localizedDescription
-                self.aiPlanStatus = nil
+                if LLMClient.isCancellationError(error) {
+                    self.aiPlanStatus = nil
+                } else {
+                    self.aiPlanError = error.localizedDescription
+                    self.aiPlanStatus = nil
+                }
             }
-            self.isParsingInstruction = false
+            if !Task.isCancelled {
+                self.isParsingInstruction = false
+            }
         }
     }
 
@@ -172,7 +177,8 @@ final class VideoStudioViewModel: ObservableObject {
             .filter { !$0.isEmpty }
         let useAI = useAISemanticDetection
 
-        activeAITask = Task { @MainActor in
+        activeAITask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
                 let regions = try await VideoAIService.shared.detectSensitiveBlurRegions(
                     videoURL: url,
@@ -185,12 +191,16 @@ final class VideoStudioViewModel: ObservableObject {
                 if !regions.isEmpty {
                     self.editPlan.blurRegions.append(contentsOf: regions)
                 }
-            } catch is CancellationError {
-                self.sensitiveScanStatus = "已取消扫描"
             } catch {
-                self.sensitiveScanStatus = "扫描失败：\(error.localizedDescription)"
+                if LLMClient.isCancellationError(error) {
+                    self.sensitiveScanStatus = "已取消扫描"
+                } else {
+                    self.sensitiveScanStatus = "扫描失败：\(error.localizedDescription)"
+                }
             }
-            self.isScanningSensitive = false
+            if !Task.isCancelled {
+                self.isScanningSensitive = false
+            }
         }
     }
 
@@ -215,7 +225,8 @@ final class VideoStudioViewModel: ObservableObject {
         let meta = metadata ?? VideoMetadata(url: url, duration: 10, naturalSize: CGSize(width: 1280, height: 720), hasAudio: true, fileSizeBytes: 0)
         let q = customQuestion ?? summaryQuestion
 
-        activeAITask = Task { @MainActor in
+        activeAITask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
                 _ = try await VideoAIService.shared.streamVideoSummary(
                     videoURL: url,
@@ -229,12 +240,16 @@ final class VideoStudioViewModel: ObservableObject {
                     }
                 )
                 self.summaryStatus = "分析完成"
-            } catch is CancellationError {
-                self.summaryStatus = "已停止"
             } catch {
-                self.summaryStatus = "出错：\(error.localizedDescription)"
+                if LLMClient.isCancellationError(error) {
+                    self.summaryStatus = "已停止"
+                } else {
+                    self.summaryStatus = "出错：\(error.localizedDescription)"
+                }
             }
-            self.isGeneratingSummary = false
+            if !Task.isCancelled {
+                self.isGeneratingSummary = false
+            }
         }
     }
 
@@ -247,7 +262,8 @@ final class VideoStudioViewModel: ObservableObject {
         let url = sourceURL
         let duration = metadata?.duration ?? 10
 
-        activeAITask = Task { @MainActor in
+        activeAITask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
                 let entries = try await VideoAIService.shared.extractVideoTextTimeline(
                     videoURL: url,
@@ -261,12 +277,16 @@ final class VideoStudioViewModel: ObservableObject {
                     self.summaryText = entries.map { "[\($0.formattedTime)]\n\($0.text)" }.joined(separator: "\n\n---\n\n")
                 }
                 self.summaryStatus = "共提取 \(entries.count) 个时间节点文字（本地 Vision 免费离线）"
-            } catch is CancellationError {
-                self.summaryStatus = "已停止"
             } catch {
-                self.summaryStatus = "提取失败：\(error.localizedDescription)"
+                if LLMClient.isCancellationError(error) {
+                    self.summaryStatus = "已停止"
+                } else {
+                    self.summaryStatus = "提取失败：\(error.localizedDescription)"
+                }
             }
-            self.isGeneratingSummary = false
+            if !Task.isCancelled {
+                self.isGeneratingSummary = false
+            }
         }
     }
 
@@ -311,7 +331,8 @@ final class VideoStudioViewModel: ObservableObject {
         exportStatusMessage = planToRun.outputFormat == .gif ? "正在渲染 GIF 动图..." : "正在渲染 MP4 视频..."
 
         let src = sourceURL
-        activeExportTask = Task { @MainActor in
+        activeExportTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
                 let finalURL = try await VideoProcessorService.shared.exportVideo(
                     sourceURL: src,
@@ -327,13 +348,17 @@ final class VideoStudioViewModel: ObservableObject {
                 if planToRun.outputFormat == .mp4 {
                     self.switchPreviewToExported()
                 }
-            } catch is CancellationError {
-                self.exportStatusMessage = "已取消导出"
             } catch {
-                self.exportError = error.localizedDescription
-                self.exportStatusMessage = nil
+                if LLMClient.isCancellationError(error) || (error as? VideoProcessError)?.errorDescription == VideoProcessError.cancelled.errorDescription {
+                    self.exportStatusMessage = "已取消导出"
+                } else {
+                    self.exportError = error.localizedDescription
+                    self.exportStatusMessage = nil
+                }
             }
-            self.isExporting = false
+            if !Task.isCancelled {
+                self.isExporting = false
+            }
         }
     }
 
@@ -345,10 +370,23 @@ final class VideoStudioViewModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = activeFile.lastPathComponent
 
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let dest = panel.url else { return }
-            try? FileManager.default.removeItem(at: dest)
-            try? FileManager.default.copyItem(at: activeFile, to: dest)
+            // Critical guard: never delete source file when user saves over the exact same path!
+            if dest.standardizedFileURL == activeFile.standardizedFileURL {
+                self?.exportStatusMessage = "文件已位于目标路径：\(dest.lastPathComponent)"
+                return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: activeFile, to: dest)
+                self?.exportStatusMessage = "已另存为：\(dest.lastPathComponent)"
+                self?.exportError = nil
+            } catch {
+                self?.exportError = "另存为失败：\(error.localizedDescription)"
+            }
         }
 
         if let window {

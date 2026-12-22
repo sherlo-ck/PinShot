@@ -24,10 +24,16 @@ enum ClipboardPinRenderer {
         }
 
         // 2. Copied image file URL from Finder (⌘C on an image file)
+        let maxFileBytes = 50 * 1024 * 1024 // 50 MB cap to prevent main-thread freeze / OOM
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
             for url in urls {
-                if supportedImageExtensions.contains(url.pathExtension.lowercased()),
-                   let data = try? Data(contentsOf: url),
+                guard supportedImageExtensions.contains(url.pathExtension.lowercased()) else { continue }
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let size = values.fileSize, size > 0, size <= maxFileBytes else {
+                    continue
+                }
+                if let data = try? Data(contentsOf: url),
                    let image = normalizedImage(from: data) {
                     return ClipboardPinPayload(image: image, sourceText: nil)
                 }
@@ -60,8 +66,12 @@ enum ClipboardPinRenderer {
     private static func normalizedImage(from data: Data) -> NSImage? {
         guard let rep = NSBitmapImageRep(data: data),
               let cgImage = rep.cgImage else {
-            return NSImage(data: data)
+            if let fallback = NSImage(data: data), fallback.size.width >= 1, fallback.size.height >= 1 {
+                return fallback
+            }
+            return nil
         }
+        guard cgImage.width >= 1, cgImage.height >= 1 else { return nil }
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
         // Cap initial display size nicely for huge images while preserving full pixel resolution
         var displayW = CGFloat(cgImage.width) / scale
@@ -77,7 +87,7 @@ enum ClipboardPinRenderer {
             displayW *= ratio
             displayH *= ratio
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: round(displayW), height: round(displayH)))
+        return NSImage(cgImage: cgImage, size: NSSize(width: max(1, round(displayW)), height: max(1, round(displayH))))
     }
 
     private static func parseHexColor(_ text: String) -> NSColor? {

@@ -3,6 +3,7 @@ import Foundation
 
 enum LLMError: LocalizedError {
     case missingAPIKey
+    case missingModel
     case invalidURL(String)
     case imageEncodingFailed
     case httpError(statusCode: Int, message: String)
@@ -12,8 +13,10 @@ enum LLMError: LocalizedError {
         switch self {
         case .missingAPIKey:
             return "尚未配置大模型 API Key。请点击右上角「设置」或菜单栏「偏好设置」填入 API Key（本地 Ollama 可随便填一个占位字符，如 ollama）。"
+        case .missingModel:
+            return "尚未配置模型名称。请在「偏好设置」中填写或从下拉列表选择有效模型。"
         case .invalidURL(let raw):
-            return "无效的 API 地址：\(raw)"
+            return "无效的 API 地址（仅支持 http:// 或 https://）：\(raw)"
         case .imageEncodingFailed:
             return "图片编码失败，无法发送给视觉模型。"
         case .httpError(let statusCode, let message):
@@ -34,6 +37,70 @@ final class LLMClient {
     static let shared = LLMClient()
     private init() {}
 
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+
+    static func isLocalHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
+    static func isLocalBaseURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        return isLocalHost(url)
+    }
+
+    static func isDashScopeHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "dashscope.aliyuncs.com"
+            || host.hasSuffix(".dashscope.aliyuncs.com")
+            || host == "dashscope-intl.aliyuncs.com"
+            || host.hasSuffix(".dashscope-intl.aliyuncs.com")
+    }
+
+    static func isDashScopeBaseURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        return isDashScopeHost(url)
+    }
+
+    static func isDeepSeekBaseURL(_ raw: String) -> Bool {
+        guard let host = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        return host == "api.deepseek.com" || host.hasSuffix(".deepseek.com")
+    }
+
+    static func isGeminiBaseURL(_ raw: String) -> Bool {
+        guard let host = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        return host == "generativelanguage.googleapis.com"
+    }
+
+    /// Picks a usable chat/translation text model, avoiding OCR-only models such as `qwen3.5-ocr`.
+    static func effectiveTextModel(textModel: String, visionModel: String) -> String {
+        let rawText = textModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVision = visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawText.isEmpty && !rawText.lowercased().contains("ocr") {
+            return rawText
+        }
+        return rawVision.isEmpty ? rawText : rawVision
+    }
+
+    private func validatedHTTPURL(from raw: String) throws -> URL {
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host, !host.isEmpty else {
+            throw LLMError.invalidURL(raw)
+        }
+        return url
+    }
+
     func chatEndpointURL(from baseURL: String) throws -> URL {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -46,10 +113,7 @@ final class LLMClient {
         } else {
             finalString = cleaned + "/chat/completions"
         }
-        guard let url = URL(string: finalString), url.scheme != nil, url.host != nil else {
-            throw LLMError.invalidURL(finalString)
-        }
-        return url
+        return try validatedHTTPURL(from: finalString)
     }
 
     func modelsEndpointURL(from baseURL: String) throws -> URL {
@@ -62,20 +126,15 @@ final class LLMClient {
             cleaned = String(cleaned.dropLast("/chat/completions".count))
         }
         let finalString = cleaned.hasSuffix("/models") ? cleaned : cleaned + "/models"
-        guard let url = URL(string: finalString), url.scheme != nil, url.host != nil else {
-            throw LLMError.invalidURL(finalString)
-        }
-        return url
+        return try validatedHTTPURL(from: finalString)
     }
 
     func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isLocal = baseURL.contains("localhost") || baseURL.contains("127.0.0.1")
-        if key.isEmpty && !isLocal {
+        let url = try modelsEndpointURL(from: baseURL)
+        if key.isEmpty && !Self.isLocalHost(url) {
             throw LLMError.missingAPIKey
         }
-
-        let url = try modelsEndpointURL(from: baseURL)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 30
@@ -127,9 +186,12 @@ final class LLMClient {
         config: LLMRequestConfig,
         image: NSImage,
         prompt: String,
+        maxDimension: CGFloat = 2048,
+        disableThinking: Bool = false,
+        maxTokens: Int? = nil,
         onChunk: @escaping @MainActor (String) -> Void
     ) async throws -> String {
-        guard let dataURL = ImageExportHelper.jpegBase64ForLLM(from: image) else {
+        guard let dataURL = ImageExportHelper.jpegBase64ForLLM(from: image, maxDimension: maxDimension, quality: maxDimension <= 1024 ? 0.78 : 0.88) else {
             throw LLMError.imageEncodingFailed
         }
 
@@ -151,7 +213,13 @@ final class LLMClient {
             ]
         ]
 
-        return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
+        return try await streamCompletion(
+            config: config,
+            messages: messages,
+            disableThinking: disableThinking,
+            maxTokens: maxTokens,
+            onChunk: onChunk
+        )
     }
 
     func streamMultiImageVisionChat(
@@ -188,6 +256,8 @@ final class LLMClient {
         config: LLMRequestConfig,
         systemPrompt: String? = nil,
         userText: String,
+        disableThinking: Bool = false,
+        maxTokens: Int? = nil,
         onChunk: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         var messages: [[String: Any]] = []
@@ -195,7 +265,54 @@ final class LLMClient {
             messages.append(["role": "system", "content": systemPrompt])
         }
         messages.append(["role": "user", "content": userText])
-        return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
+        return try await streamCompletion(
+            config: config,
+            messages: messages,
+            disableThinking: disableThinking,
+            maxTokens: maxTokens,
+            onChunk: onChunk
+        )
+    }
+
+    func streamAudioChat(
+        config: LLMRequestConfig,
+        wavData: Data,
+        prompt: String,
+        disableThinking: Bool = true,
+        maxTokens: Int? = 160,
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        let base64Audio = wavData.base64EncodedString()
+        // DashScope compatible-mode requires data URI prefix for input_audio.data; OpenAI/Gemini take raw base64
+        let audioPayload = Self.isDashScopeBaseURL(config.baseURL)
+            ? "data:audio/wav;base64,\(base64Audio)"
+            : base64Audio
+
+        let messages: [[String: Any]] = [
+            [
+                "role": "user",
+                "content": [
+                    [
+                        "type": "text",
+                        "text": prompt
+                    ],
+                    [
+                        "type": "input_audio",
+                        "input_audio": [
+                            "data": audioPayload,
+                            "format": "wav"
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        return try await streamCompletion(
+            config: config,
+            messages: messages,
+            disableThinking: disableThinking,
+            maxTokens: maxTokens,
+            onChunk: onChunk
+        )
     }
 
     func testConnection(config: LLMRequestConfig) async throws -> String {
@@ -211,15 +328,21 @@ final class LLMClient {
     private func streamCompletion(
         config: LLMRequestConfig,
         messages: [[String: Any]],
+        disableThinking: Bool = false,
+        maxTokens: Int? = nil,
         onChunk: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isLocalOllama = config.baseURL.contains("localhost") || config.baseURL.contains("127.0.0.1")
-        if key.isEmpty && !isLocalOllama {
-            throw LLMError.missingAPIKey
+        let modelName = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !modelName.isEmpty else {
+            throw LLMError.missingModel
         }
 
         let url = try chatEndpointURL(from: config.baseURL)
+        if key.isEmpty && !Self.isLocalHost(url) {
+            throw LLMError.missingAPIKey
+        }
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
@@ -228,12 +351,18 @@ final class LLMClient {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
 
-        let body: [String: Any] = [
-            "model": config.model.trimmingCharacters(in: .whitespacesAndNewlines),
+        var body: [String: Any] = [
+            "model": modelName,
             "messages": messages,
             "stream": true,
-            "temperature": 0.2
+            "temperature": 0.15
         ]
+        if let maxTokens {
+            body["max_tokens"] = maxTokens
+        }
+        if disableThinking && Self.isDashScopeHost(url) {
+            body["enable_thinking"] = false
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
@@ -244,6 +373,7 @@ final class LLMClient {
         if !(200...299).contains(http.statusCode) {
             var errorBody = Data()
             for try await byte in bytes {
+                try Task.checkCancellation()
                 errorBody.append(byte)
                 if errorBody.count > 16384 { break }
             }
@@ -254,8 +384,11 @@ final class LLMClient {
         let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
         if contentType.contains("application/json") && !contentType.contains("text/event-stream") {
             var jsonData = Data()
+            let maxJSONBytes = 16 * 1024 * 1024
             for try await byte in bytes {
+                try Task.checkCancellation()
                 jsonData.append(byte)
+                if jsonData.count >= maxJSONBytes { break }
             }
             if let text = extractNonStreamContent(from: jsonData), !text.isEmpty {
                 await onChunk(text)
@@ -294,6 +427,21 @@ final class LLMClient {
         return accumulated
     }
 
+    private func extractContentValue(_ raw: Any?) -> String? {
+        if let content = raw as? String {
+            return content
+        }
+        if let parts = raw as? [[String: Any]] {
+            let texts = parts.compactMap { part -> String? in
+                if let text = part["text"] as? String { return text }
+                return nil
+            }
+            let joined = texts.joined()
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
+    }
+
     private func extractDeltaContent(from jsonString: String) -> String? {
         guard let data = jsonString.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -302,13 +450,12 @@ final class LLMClient {
             return nil
         }
 
-        if let delta = first["delta"] as? [String: Any] {
-            if let content = delta["content"] as? String {
-                return content
-            }
+        if let delta = first["delta"] as? [String: Any],
+           let content = extractContentValue(delta["content"]) {
+            return content
         }
         if let message = first["message"] as? [String: Any],
-           let content = message["content"] as? String {
+           let content = extractContentValue(message["content"]) {
             return content
         }
         return nil
@@ -321,7 +468,7 @@ final class LLMClient {
               let message = first["message"] as? [String: Any] else {
             return nil
         }
-        return message["content"] as? String
+        return extractContentValue(message["content"])
     }
 
     private func extractErrorMessage(from data: Data) -> String? {
@@ -342,6 +489,10 @@ final class LLMClient {
                 }
             }
         }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw.count > 500 ? String(raw.prefix(500)) + "…" : raw
     }
 }

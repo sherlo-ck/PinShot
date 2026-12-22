@@ -149,7 +149,7 @@ struct LLMProviderPreset: Identifiable, Hashable {
             id: "qwen",
             name: "通义千问 (DashScope)",
             baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            defaultVisionModel: "qwen-vl-max-latest",
+            defaultVisionModel: "qwen3.8-flash",
             defaultTextModel: "qwen-plus",
             supportsVision: true
         ),
@@ -191,14 +191,21 @@ struct LLMProviderPreset: Identifiable, Hashable {
 final class SecretStore {
     static let shared = SecretStore()
 
+    private let dirURL: URL
     private let fileURL: URL
 
     private init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("PinShot", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        self.dirURL = dir
         self.fileURL = dir.appendingPathComponent("secrets.json")
+        if fm.fileExists(atPath: fileURL.path) {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
     }
 
     func loadAPIKey() -> String {
@@ -212,8 +219,25 @@ final class SecretStore {
     func saveAPIKey(_ key: String) {
         let dict = ["apiKey": key]
         guard let data = try? JSONEncoder().encode(dict) else { return }
-        try? data.write(to: fileURL, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirURL.path)
+
+        // Create temporary file with 0o600 upfront so credentials are never world-readable on disk (avoids TOCTOU)
+        let tmpURL = dirURL.appendingPathComponent(".secrets_\(UUID().uuidString).tmp")
+        let created = fm.createFile(atPath: tmpURL.path, contents: data, attributes: [.posixPermissions: 0o600])
+        if created {
+            if fm.fileExists(atPath: fileURL.path) {
+                if (try? fm.replaceItemAt(fileURL, withItemAt: tmpURL)) == nil {
+                    try? fm.removeItem(at: tmpURL)
+                }
+            } else {
+                if (try? fm.moveItem(at: tmpURL, to: fileURL)) == nil {
+                    try? fm.removeItem(at: tmpURL)
+                }
+            }
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 }
 
@@ -222,6 +246,7 @@ final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
     private let defaults = UserDefaults.standard
+    private var isBatchUpdatingHotkeys = false
 
     @Published var baseURL: String {
         didSet { defaults.set(baseURL, forKey: "llm.baseURL") }
@@ -253,37 +278,43 @@ final class AppSettings: ObservableObject {
     @Published var captureHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(captureHotkey, forKey: "hotkey.capture")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var ocrHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(ocrHotkey, forKey: "hotkey.ocr")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var translateHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(translateHotkey, forKey: "hotkey.translate")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var pinHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(pinHotkey, forKey: "hotkey.pin")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var pinClipboardHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(pinClipboardHotkey, forKey: "hotkey.pinClipboard")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var recordScreenHotkey: HotkeyBinding? {
         didSet {
             saveHotkey(recordScreenHotkey, forKey: "hotkey.recordScreen")
-            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+            notifyHotkeysChangedIfNeeded()
+        }
+    }
+    @Published var liveTranslateHotkey: HotkeyBinding? {
+        didSet {
+            saveHotkey(liveTranslateHotkey, forKey: "hotkey.liveTranslate")
+            notifyHotkeysChangedIfNeeded()
         }
     }
     @Published var copyOCRAfterCapture: Bool {
@@ -294,6 +325,15 @@ final class AppSettings: ObservableObject {
     }
     @Published var recordMicrophone: Bool {
         didSet { defaults.set(recordMicrophone, forKey: "recording.microphone") }
+    }
+    @Published var liveTranslateMode: LiveTranslateDisplayMode {
+        didSet { defaults.set(liveTranslateMode.rawValue, forKey: "liveTranslate.mode") }
+    }
+    @Published var liveTranslateSourceMode: LiveTranslateSourceMode {
+        didSet { defaults.set(liveTranslateSourceMode.rawValue, forKey: "liveTranslate.sourceMode") }
+    }
+    @Published var liveTranslateAudioLocale: AudioSpeechLocale {
+        didSet { defaults.set(liveTranslateAudioLocale.rawValue, forKey: "liveTranslate.audioLocale") }
     }
     @Published var cachedModels: [String] {
         didSet { defaults.set(cachedModels, forKey: "llm.cachedModels") }
@@ -328,9 +368,13 @@ final class AppSettings: ObservableObject {
         self.pinHotkey = Self.loadHotkey(from: defaults, key: "hotkey.pin", defaultValue: .defaultPin)
         self.pinClipboardHotkey = Self.loadHotkey(from: defaults, key: "hotkey.pinClipboard", defaultValue: .defaultPinClipboard)
         self.recordScreenHotkey = Self.loadHotkey(from: defaults, key: "hotkey.recordScreen", defaultValue: .defaultRecordScreen)
+        self.liveTranslateHotkey = Self.loadHotkey(from: defaults, key: "hotkey.liveTranslate", defaultValue: .defaultLiveTranslate)
         self.copyOCRAfterCapture = defaults.object(forKey: "ocr.autoCopy") as? Bool ?? false
         self.recordSystemAudio = defaults.object(forKey: "recording.systemAudio") as? Bool ?? true
         self.recordMicrophone = defaults.object(forKey: "recording.microphone") as? Bool ?? true
+        self.liveTranslateMode = LiveTranslateDisplayMode(rawValue: defaults.string(forKey: "liveTranslate.mode") ?? "") ?? .subtitleWindow
+        self.liveTranslateSourceMode = LiveTranslateSourceMode(rawValue: defaults.string(forKey: "liveTranslate.sourceMode") ?? "") ?? .autoFallbackAudio
+        self.liveTranslateAudioLocale = AudioSpeechLocale(rawValue: defaults.string(forKey: "liveTranslate.audioLocale") ?? "") ?? .enUS
         self.cachedModels = defaults.stringArray(forKey: "llm.cachedModels") ?? []
     }
 
@@ -355,7 +399,17 @@ final class AppSettings: ObservableObject {
         return defaultValue
     }
 
+    private func notifyHotkeysChangedIfNeeded() {
+        guard !isBatchUpdatingHotkeys else { return }
+        NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+    }
+
     func applyHotkeyPreset(_ preset: HotkeyPreset) {
+        isBatchUpdatingHotkeys = true
+        defer {
+            isBatchUpdatingHotkeys = false
+            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+        }
         switch preset {
         case .optionLetters:
             captureHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: UInt32(optionKey))
@@ -364,6 +418,7 @@ final class AppSettings: ObservableObject {
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: UInt32(optionKey))
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(optionKey))
             recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(optionKey))
+            liveTranslateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_L), carbonModifiers: UInt32(optionKey))
         case .commandShiftNumbers:
             let mods = UInt32(cmdKey | shiftKey)
             captureHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_1), carbonModifiers: mods)
@@ -372,6 +427,7 @@ final class AppSettings: ObservableObject {
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_4), carbonModifiers: mods)
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_5), carbonModifiers: mods)
             recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_6), carbonModifiers: mods)
+            liveTranslateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_7), carbonModifiers: mods)
         case .controlShiftLetters:
             let mods = UInt32(controlKey | shiftKey)
             captureHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: mods)
@@ -380,10 +436,16 @@ final class AppSettings: ObservableObject {
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods)
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: mods)
             recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: mods)
+            liveTranslateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_L), carbonModifiers: mods)
         }
     }
 
     func setHotkey(_ binding: HotkeyBinding?, for action: GlobalHotkeyAction) {
+        isBatchUpdatingHotkeys = true
+        defer {
+            isBatchUpdatingHotkeys = false
+            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+        }
         // Clear duplicate binding on other actions to prevent conflict
         if let binding {
             if action != .capture && captureHotkey == binding { captureHotkey = nil }
@@ -392,6 +454,7 @@ final class AppSettings: ObservableObject {
             if action != .pin && pinHotkey == binding { pinHotkey = nil }
             if action != .pinClipboard && pinClipboardHotkey == binding { pinClipboardHotkey = nil }
             if action != .recordScreen && recordScreenHotkey == binding { recordScreenHotkey = nil }
+            if action != .liveTranslate && liveTranslateHotkey == binding { liveTranslateHotkey = nil }
         }
         switch action {
         case .capture: captureHotkey = binding
@@ -400,6 +463,7 @@ final class AppSettings: ObservableObject {
         case .pin: pinHotkey = binding
         case .pinClipboard: pinClipboardHotkey = binding
         case .recordScreen: recordScreenHotkey = binding
+        case .liveTranslate: liveTranslateHotkey = binding
         }
     }
 
@@ -411,6 +475,7 @@ final class AppSettings: ObservableObject {
         case .pin: return pinHotkey
         case .pinClipboard: return pinClipboardHotkey
         case .recordScreen: return recordScreenHotkey
+        case .liveTranslate: return liveTranslateHotkey
         }
     }
 

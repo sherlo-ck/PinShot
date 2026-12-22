@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var videoStudioControllers: [VideoStudioWindowController] = []
     private var isRecordingScreen = false
     private var recordingElapsedText = "00:00"
+    private var isLiveTranslating = false
+    private var liveTranslateDisplayMode: LiveTranslateDisplayMode = .subtitleWindow
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -19,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupHotkeys()
         setupPinCallbacks()
         setupRecordingCallbacks()
+        setupLiveTranslateCallbacks()
 
         NotificationCenter.default.addObserver(
             self,
@@ -33,8 +36,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        captureController.cancelIfActive()
+        RecordingCoordinator.shared.cancelSelection()
+        LiveTranslateCoordinator.shared.cancelSelection()
+        LiveTranslateCoordinator.shared.stop()
+
+        if RecordingCoordinator.shared.isRecording {
+            RecordingCoordinator.shared.stopBeforeTerminate {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        captureController.cancelIfActive()
+        RecordingCoordinator.shared.cancelSelection()
+        LiveTranslateCoordinator.shared.cancelSelection()
+        LiveTranslateCoordinator.shared.stop()
         GlobalHotkeyManager.shared.unregisterAll()
+    }
+
+    private func dismissAllSelectionOverlays() {
+        captureController.cancelIfActive()
+        RecordingCoordinator.shared.cancelSelection()
+        LiveTranslateCoordinator.shared.cancelSelection()
     }
 
     private func setupMainMenu() {
@@ -102,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pinHint = settings.pinHotkey?.displayString ?? "未设置"
         let pinClipboardHint = settings.pinClipboardHotkey?.displayString ?? "未设置"
         let recordHint = settings.recordScreenHotkey?.displayString ?? "未设置"
+        let liveTranslateHint = settings.liveTranslateHotkey?.displayString ?? "未设置"
 
         if isRecordingScreen {
             let stopRecordItem = NSMenuItem(
@@ -112,6 +141,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopRecordItem.target = self
             stopRecordItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
             menu.addItem(stopRecordItem)
+            menu.addItem(.separator())
+        }
+
+        if isLiveTranslating {
+            let switchModeTitle = liveTranslateDisplayMode == .subtitleWindow
+                ? "实时翻译：切换为「原地覆盖」模式"
+                : "实时翻译：切换为「悬浮字幕窗」模式"
+            let switchLiveItem = NSMenuItem(
+                title: switchModeTitle,
+                action: #selector(actionToggleLiveTranslateMode),
+                keyEquivalent: ""
+            )
+            switchLiveItem.target = self
+            switchLiveItem.image = NSImage(systemSymbolName: "rectangle.2.swap", accessibilityDescription: nil)
+            menu.addItem(switchLiveItem)
+
+            let stopLiveItem = NSMenuItem(
+                title: "停止实时翻译",
+                action: #selector(actionStopLiveTranslate),
+                keyEquivalent: ""
+            )
+            stopLiveItem.target = self
+            stopLiveItem.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            menu.addItem(stopLiveItem)
             menu.addItem(.separator())
         }
 
@@ -141,6 +194,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         translateItem.target = self
         translateItem.image = NSImage(systemSymbolName: "translate", accessibilityDescription: nil)
         menu.addItem(translateItem)
+
+        let liveTranslateItem = NSMenuItem(
+            title: "实时屏幕翻译（区域/全屏）  (\(liveTranslateHint))",
+            action: #selector(actionLiveTranslate),
+            keyEquivalent: ""
+        )
+        liveTranslateItem.target = self
+        liveTranslateItem.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: nil)
+        menu.addItem(liveTranslateItem)
+
+        let liveFullTranslateItem = NSMenuItem(
+            title: "全屏实时翻译（无字幕自动听声音）",
+            action: #selector(actionLiveTranslateFullScreen),
+            keyEquivalent: ""
+        )
+        liveFullTranslateItem.target = self
+        liveFullTranslateItem.image = NSImage(systemSymbolName: "rectangle.on.rectangle.angled", accessibilityDescription: nil)
+        menu.addItem(liveFullTranslateItem)
+
+        let liveAudioTranslateItem = NSMenuItem(
+            title: "系统声音实时同传（纯音频转中文）",
+            action: #selector(actionLiveTranslateSystemAudio),
+            keyEquivalent: ""
+        )
+        liveAudioTranslateItem.target = self
+        liveAudioTranslateItem.image = NSImage(systemSymbolName: "waveform.badge.mic", accessibilityDescription: nil)
+        menu.addItem(liveAudioTranslateItem)
 
         let pinItem = NSMenuItem(
             title: "快捷截图贴图  (\(pinHint))",
@@ -256,6 +336,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.actionPinClipboard()
             case .recordScreen:
                 self?.actionRecordScreen()
+            case .liveTranslate:
+                self?.actionLiveTranslate()
             }
         }
         GlobalHotkeyManager.shared.register(from: AppSettings.shared)
@@ -266,20 +348,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.isRecordingScreen = recording
             self.recordingElapsedText = elapsed
-            self.updateStatusBarRecordingAppearance()
+            self.updateStatusBarAppearance()
         }
         RecordingCoordinator.shared.onRecordingFinished = { [weak self] url in
             self?.presentVideoStudio(for: url)
         }
     }
 
-    private func updateStatusBarRecordingAppearance() {
+    private func setupLiveTranslateCallbacks() {
+        LiveTranslateCoordinator.shared.onActiveStateChanged = { [weak self] active, mode in
+            guard let self else { return }
+            self.isLiveTranslating = active
+            self.liveTranslateDisplayMode = mode
+            self.updateStatusBarAppearance()
+        }
+        LiveTranslateCoordinator.shared.onOpenSettings = {
+            SettingsWindowController.shared.show()
+        }
+    }
+
+    private func updateStatusBarAppearance() {
         guard let button = statusItem.button else { return }
         if isRecordingScreen {
             let symbol = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "录制中")
             let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
             button.image = symbol?.withSymbolConfiguration(config)
             button.title = " \(recordingElapsedText)"
+        } else if isLiveTranslating {
+            let symbol = NSImage(systemSymbolName: "captions.bubble.fill", accessibilityDescription: "实时翻译中")
+            let config = NSImage.SymbolConfiguration(paletteColors: [.systemCyan])
+            button.image = symbol?.withSymbolConfiguration(config)
+            button.title = " 译"
         } else {
             button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "PinShot")
             button.title = ""
@@ -328,12 +427,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func actionRecordScreen() {
+        dismissAllSelectionOverlays()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             RecordingCoordinator.shared.beginSelection(startFullScreen: false)
         }
     }
 
     @objc private func actionRecordFullScreen() {
+        dismissAllSelectionOverlays()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             RecordingCoordinator.shared.beginSelection(startFullScreen: true)
         }
@@ -349,6 +450,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func actionToggleRecordMic() {
         AppSettings.shared.recordMicrophone.toggle()
+    }
+
+    @objc private func actionLiveTranslate() {
+        if LiveTranslateCoordinator.shared.isRunning {
+            LiveTranslateCoordinator.shared.stop()
+            return
+        }
+        dismissAllSelectionOverlays()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            LiveTranslateCoordinator.shared.beginSelection(startFullScreen: false)
+        }
+    }
+
+    @objc private func actionLiveTranslateFullScreen() {
+        dismissAllSelectionOverlays()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            LiveTranslateCoordinator.shared.beginSelection(startFullScreen: true)
+        }
+    }
+
+    @objc private func actionLiveTranslateSystemAudio() {
+        dismissAllSelectionOverlays()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            LiveTranslateCoordinator.shared.startDirectSystemAudioTranslation()
+        }
+    }
+
+    @objc private func actionToggleLiveTranslateMode() {
+        LiveTranslateCoordinator.shared.toggleDisplayMode()
+    }
+
+    @objc private func actionStopLiveTranslate() {
+        LiveTranslateCoordinator.shared.stop()
     }
 
     @objc private func actionOpenLocalVideoStudio() {
@@ -386,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startCapture(mode: CaptureQuickAction) {
+        dismissAllSelectionOverlays()
         // Delay slightly so menu bar closes before capturing screen
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             self?.captureController.beginCapture(quickAction: mode) { [weak self] result in
@@ -438,10 +573,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func flashMenuBarSuccess() {
         guard let button = statusItem.button else { return }
-        let original = button.image
         button.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "已复制")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-            button.image = original
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.updateStatusBarAppearance()
         }
     }
 }

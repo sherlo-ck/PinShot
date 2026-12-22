@@ -286,19 +286,22 @@ final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
         }
 
         let scStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoSampleQueue)
-        if config.recordSystemAudio {
-            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue)
-        }
-        if #available(macOS 15.0, *), micActive {
-            try scStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioSampleQueue)
-        }
-
-        self.stream = scStream
         do {
+            try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoSampleQueue)
+            if config.recordSystemAudio {
+                try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue)
+            }
+            if #available(macOS 15.0, *), micActive {
+                try scStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioSampleQueue)
+            }
+            self.stream = scStream
             try await scStream.startCapture()
         } catch {
-            writer.cancelWriting()
+            self.stream = nil
+            writerQueue.sync {
+                writer.cancelWriting()
+                self.clearWriterStateLocked()
+            }
             try? FileManager.default.removeItem(at: fileURL)
             throw ScreenRecorderError.recordingFailed(error.localizedDescription)
         }
@@ -329,11 +332,26 @@ final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
                     return
                 }
 
+                guard let w else {
+                    self.clearWriterStateLocked()
+                    continuation.resume(returning: (nil, url, 0, false))
+                    return
+                }
+
+                guard w.status == .writing else {
+                    if w.status == .unknown {
+                        w.cancelWriting()
+                    }
+                    self.clearWriterStateLocked()
+                    continuation.resume(returning: (w, url, count, false))
+                    return
+                }
+
                 self.videoInput?.markAsFinished()
                 self.systemAudioInput?.markAsFinished()
                 self.micAudioInput?.markAsFinished()
 
-                w?.finishWriting {
+                w.finishWriting {
                     self.writerQueue.async {
                         self.clearWriterStateLocked()
                         continuation.resume(returning: (w, url, count, mix))
@@ -449,41 +467,95 @@ final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
         let videoQueue = DispatchQueue(label: "com.local.pinshot.mix.video")
         let audioQueue = DispatchQueue(label: "com.local.pinshot.mix.audio")
 
+        final class MixTransferBox: @unchecked Sendable {
+            let reader: AVAssetReader
+            let writer: AVAssetWriter
+            let videoReaderOutput: AVAssetReaderTrackOutput
+            let videoWriterInput: AVAssetWriterInput
+            let audioReaderOutput: AVAssetReaderAudioMixOutput
+            let audioWriterInput: AVAssetWriterInput
+            var videoFinished = false
+            var audioFinished = false
+
+            init(
+                reader: AVAssetReader,
+                writer: AVAssetWriter,
+                videoReaderOutput: AVAssetReaderTrackOutput,
+                videoWriterInput: AVAssetWriterInput,
+                audioReaderOutput: AVAssetReaderAudioMixOutput,
+                audioWriterInput: AVAssetWriterInput
+            ) {
+                self.reader = reader
+                self.writer = writer
+                self.videoReaderOutput = videoReaderOutput
+                self.videoWriterInput = videoWriterInput
+                self.audioReaderOutput = audioReaderOutput
+                self.audioWriterInput = audioWriterInput
+            }
+        }
+
+        let box = MixTransferBox(
+            reader: reader,
+            writer: writer,
+            videoReaderOutput: videoReaderOutput,
+            videoWriterInput: videoWriterInput,
+            audioReaderOutput: audioReaderOutput,
+            audioWriterInput: audioWriterInput
+        )
+
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let group = DispatchGroup()
 
             group.enter()
-            videoWriterInput.requestMediaDataWhenReady(on: videoQueue) {
-                while videoWriterInput.isReadyForMoreMediaData {
-                    if let sample = videoReaderOutput.copyNextSampleBuffer() {
-                        videoWriterInput.append(sample)
+            box.videoWriterInput.requestMediaDataWhenReady(on: videoQueue) {
+                guard !box.videoFinished else { return }
+                while box.videoWriterInput.isReadyForMoreMediaData {
+                    if box.reader.status == .reading,
+                       box.writer.status == .writing,
+                       let sample = box.videoReaderOutput.copyNextSampleBuffer() {
+                        if !box.videoWriterInput.append(sample) {
+                            box.videoFinished = true
+                            box.videoWriterInput.markAsFinished()
+                            group.leave()
+                            return
+                        }
                     } else {
-                        videoWriterInput.markAsFinished()
+                        box.videoFinished = true
+                        box.videoWriterInput.markAsFinished()
                         group.leave()
-                        break
+                        return
                     }
                 }
             }
 
             group.enter()
-            audioWriterInput.requestMediaDataWhenReady(on: audioQueue) {
-                while audioWriterInput.isReadyForMoreMediaData {
-                    if let sample = audioReaderOutput.copyNextSampleBuffer() {
-                        audioWriterInput.append(sample)
+            box.audioWriterInput.requestMediaDataWhenReady(on: audioQueue) {
+                guard !box.audioFinished else { return }
+                while box.audioWriterInput.isReadyForMoreMediaData {
+                    if box.reader.status == .reading,
+                       box.writer.status == .writing,
+                       let sample = box.audioReaderOutput.copyNextSampleBuffer() {
+                        if !box.audioWriterInput.append(sample) {
+                            box.audioFinished = true
+                            box.audioWriterInput.markAsFinished()
+                            group.leave()
+                            return
+                        }
                     } else {
-                        audioWriterInput.markAsFinished()
+                        box.audioFinished = true
+                        box.audioWriterInput.markAsFinished()
                         group.leave()
-                        break
+                        return
                     }
                 }
             }
 
             group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                writer.finishWriting {
-                    if writer.status == .completed {
+                box.writer.finishWriting {
+                    if box.writer.status == .completed {
                         continuation.resume()
                     } else {
-                        continuation.resume(throwing: writer.error ?? ScreenRecorderError.recordingFailed("混音导出失败"))
+                        continuation.resume(throwing: box.writer.error ?? ScreenRecorderError.recordingFailed("混音导出失败"))
                     }
                 }
             }

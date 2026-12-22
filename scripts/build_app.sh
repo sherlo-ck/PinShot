@@ -73,6 +73,8 @@ ${ICON_PLIST_ENTRY}
     <string>PinShot 需要屏幕录制权限以截取屏幕画面、录制视频、进行标注、贴图及 OCR/翻译识别。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>PinShot 需要麦克风权限以在屏幕录制时同步收录您的人声讲解。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>PinShot 需要语音识别权限，以便在无字幕场景下将系统音频实时转写并翻译为中文。</string>
 </dict>
 </plist>
 EOF

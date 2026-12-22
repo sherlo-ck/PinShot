@@ -104,7 +104,9 @@ final class VideoAIService {
         let baseURL = await MainActor.run { settings.baseURL }
         let apiKey = await MainActor.run { settings.apiKey }
 
-        if let frame = previewFrame, !visionModel.isEmpty, !baseURL.contains("deepseek.com") {
+        let effectiveText = LLMClient.effectiveTextModel(textModel: textModel, visionModel: visionModel)
+
+        if let frame = previewFrame, !visionModel.isEmpty, !LLMClient.isDeepSeekBaseURL(baseURL) {
             let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: visionModel)
             do {
                 rawReply = try await LLMClient.shared.streamVisionChat(
@@ -114,8 +116,9 @@ final class VideoAIService {
                     onChunk: { _ in }
                 )
             } catch {
+                if LLMClient.isCancellationError(error) { throw error }
                 // Fallback to text model if vision model fails on image input
-                let fallbackConfig = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: textModel.isEmpty ? visionModel : textModel)
+                let fallbackConfig = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: effectiveText)
                 rawReply = try await LLMClient.shared.streamTextChat(
                     config: fallbackConfig,
                     userText: prompt,
@@ -123,7 +126,7 @@ final class VideoAIService {
                 )
             }
         } else {
-            let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: textModel.isEmpty ? visionModel : textModel)
+            let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: effectiveText)
             rawReply = try await LLMClient.shared.streamTextChat(
                 config: config,
                 userText: prompt,
@@ -361,13 +364,10 @@ final class VideoAIService {
         let settings = await MainActor.run { AppSettings.shared }
         let apiKey = await MainActor.run { settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
         let baseURL = await MainActor.run { settings.baseURL }
-        let isLocal = baseURL.contains("localhost") || baseURL.contains("127.0.0.1")
-        guard !apiKey.isEmpty || isLocal else { return [] }
+        guard !apiKey.isEmpty || LLMClient.isLocalBaseURL(baseURL) else { return [] }
 
         let model = await MainActor.run {
-            settings.textModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? settings.visionModel
-                : settings.textModel
+            LLMClient.effectiveTextModel(textModel: settings.textModel, visionModel: settings.visionModel)
         }
         let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: model)
 
@@ -532,7 +532,7 @@ final class VideoAIService {
 """
         }
 
-        if !visionModel.isEmpty && !baseURL.contains("deepseek.com") {
+        if !visionModel.isEmpty && !LLMClient.isDeepSeekBaseURL(baseURL) {
             await onProgress("正在调用视觉模型 \(visionModel) 分析视频画面...")
             let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: visionModel)
             return try await LLMClient.shared.streamMultiImageVisionChat(
@@ -542,10 +542,11 @@ final class VideoAIService {
                 onChunk: onChunk
             )
         } else {
-            await onProgress("正在用本地 OCR 提取文字并交给 \(textModel) 总结...")
+            let effectiveText = LLMClient.effectiveTextModel(textModel: textModel, visionModel: visionModel)
+            await onProgress("正在用本地 OCR 提取文字并交给 \(effectiveText) 总结...")
             let timeline = try await extractVideoTextTimeline(videoURL: videoURL, duration: metadata.duration, onProgress: onProgress)
             let timelineText = timeline.map { "[\($0.formattedTime)]\n\($0.text)" }.joined(separator: "\n\n")
-            let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: textModel.isEmpty ? visionModel : textModel)
+            let config = LLMRequestConfig(baseURL: baseURL, apiKey: apiKey, model: effectiveText)
             return try await LLMClient.shared.streamTextChat(
                 config: config,
                 userText: "\(prompt)\n\n以下是视频时间轴文字：\n\(timelineText)",

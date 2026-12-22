@@ -120,6 +120,9 @@ final class VideoProcessorService {
 
         let trimStart = min(max(0, plan.trimStart ?? 0), max(0, totalDuration - 0.1))
         let trimEnd = min(max(trimStart + 0.1, plan.trimEnd ?? totalDuration), totalDuration)
+        guard trimEnd - trimStart >= 0.05 else {
+            throw VideoProcessError.exportSetupFailed("裁剪区间过短，请调整起止时间。")
+        }
         let speed = min(max(0.5, plan.speed), 3.0)
 
         let sourceRange = CMTimeRange(
@@ -236,15 +239,21 @@ final class VideoProcessorService {
         }
         defer { progressTask.cancel() }
 
-        await exporter.export()
+        await withTaskCancellationHandler {
+            await exporter.export()
+        } onCancel: {
+            exporter.cancelExport()
+        }
 
         switch exporter.status {
         case .completed:
             await onProgress(1.0)
             return outputURL
         case .cancelled:
+            try? FileManager.default.removeItem(at: outputURL)
             throw VideoProcessError.cancelled
         default:
+            try? FileManager.default.removeItem(at: outputURL)
             throw VideoProcessError.exportFailed(exporter.error?.localizedDescription ?? "未知导出错误")
         }
     }
@@ -282,6 +291,9 @@ final class VideoProcessorService {
 
         let trimStart = min(max(0, plan.trimStart ?? 0), max(0, totalDuration - 0.1))
         let trimEnd = min(max(trimStart + 0.1, plan.trimEnd ?? totalDuration), totalDuration)
+        guard trimEnd - trimStart >= 0.05 else {
+            throw VideoProcessError.exportSetupFailed("裁剪区间过短，请调整起止时间。")
+        }
         let speed = min(max(0.5, plan.speed), 3.0)
         let fps = Double(min(20, max(5, plan.gifFPS)))
 
@@ -325,7 +337,10 @@ final class VideoProcessorService {
         var writtenFrames = 0
 
         for i in 0..<frameCount {
-            if Task.isCancelled { throw VideoProcessError.cancelled }
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw VideoProcessError.cancelled
+            }
             let progressRatio = Double(i) / Double(max(1, frameCount - 1))
             let sourceSec = trimStart + (trimEnd - trimStart) * progressRatio
             let cmTime = CMTime(seconds: sourceSec, preferredTimescale: 600)
@@ -361,6 +376,7 @@ final class VideoProcessorService {
         }
 
         guard writtenFrames > 0, CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: outputURL)
             throw VideoProcessError.exportFailed("GIF 写入失败")
         }
         await onProgress(1.0)

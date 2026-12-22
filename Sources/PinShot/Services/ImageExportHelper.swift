@@ -23,8 +23,24 @@ enum ImageExportHelper {
         panel.nameFieldStringValue = "PinShot_\(formatter.string(from: Date())).png"
 
         let handler: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url, let data = pngData(from: image) else { return }
-            try? data.write(to: url, options: .atomic)
+            guard response == .OK, let url = panel.url else { return }
+            guard let data = pngData(from: image) else {
+                let alert = NSAlert()
+                alert.messageText = "保存图片失败"
+                alert.informativeText = "无法将图片编码为 PNG 格式。"
+                alert.alertStyle = .warning
+                alert.runModal()
+                return
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "保存图片失败"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
         }
 
         if let window {

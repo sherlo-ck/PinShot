@@ -8,6 +8,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
     case pin = 4
     case pinClipboard = 5
     case recordScreen = 6
+    case liveTranslate = 7
 
     var id: UInt32 { rawValue }
 
@@ -19,6 +20,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .pin: return "快捷截图贴图"
         case .pinClipboard: return "贴图剪贴板内容（图片/文字）"
         case .recordScreen: return "录制屏幕（区域/全屏）"
+        case .liveTranslate: return "实时屏幕翻译（区域/全屏）"
         }
     }
 }
@@ -31,8 +33,9 @@ final class GlobalHotkeyManager {
 
     private var hotKeyRefs: [EventHotKeyRef?] = []
     private var eventHandlerRef: EventHandlerRef?
-    private let signature: OSType = 0x50534854 // 'PSHT'
+    private static let signature: OSType = 0x50534854 // 'PSHT'
     private var isPaused: Bool = false
+    private(set) var failedActions: Set<GlobalHotkeyAction> = []
 
     private init() {}
 
@@ -64,6 +67,7 @@ final class GlobalHotkeyManager {
             }
         }
         hotKeyRefs.removeAll()
+        failedActions.removeAll()
     }
 
     private func installHandlerIfNeeded() {
@@ -85,7 +89,9 @@ final class GlobalHotkeyManager {
                 nil,
                 &hotKeyID
             )
-            if status == noErr, let action = GlobalHotkeyAction(rawValue: hotKeyID.id) {
+            if status == noErr,
+               hotKeyID.signature == GlobalHotkeyManager.signature,
+               let action = GlobalHotkeyAction(rawValue: hotKeyID.id) {
                 DispatchQueue.main.async {
                     GlobalHotkeyManager.shared.onTrigger?(action)
                 }
@@ -105,7 +111,7 @@ final class GlobalHotkeyManager {
 
     private func registerKey(id: GlobalHotkeyAction, keyCode: UInt32, modifiers: UInt32) {
         var ref: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: signature, id: id.rawValue)
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id.rawValue)
         let status = RegisterEventHotKey(
             keyCode,
             modifiers,
@@ -116,6 +122,8 @@ final class GlobalHotkeyManager {
         )
         if status == noErr {
             hotKeyRefs.append(ref)
+        } else {
+            failedActions.insert(id)
         }
     }
 }

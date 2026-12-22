@@ -128,7 +128,7 @@ private final class PinWindowController: NSObject {
         }
         view.onSave = { [weak self] in
             guard let self else { return }
-            ImageExportHelper.saveImageWithPanel(self.image, window: self.panel)
+            ImageExportHelper.saveImageWithPanel(self.image, window: nil)
         }
         view.menuProvider = { [weak self] in
             self?.buildContextMenu()
@@ -255,7 +255,7 @@ private final class PinWindowController: NSObject {
     }
 
     @objc private func menuSave() {
-        ImageExportHelper.saveImageWithPanel(image, window: panel)
+        ImageExportHelper.saveImageWithPanel(image, window: nil)
     }
 
     @objc private func menuOCR() {

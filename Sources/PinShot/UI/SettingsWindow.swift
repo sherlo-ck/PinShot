@@ -13,12 +13,14 @@ final class SettingsViewModel: ObservableObject {
     @Published var hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     @Published var recordingAction: GlobalHotkeyAction?
     @Published var hotkeyHintMessage: String?
+    @Published var conflictedHotkeys: Set<GlobalHotkeyAction> = []
 
     private var keyMonitor: Any?
 
     func refreshPermission() {
         hasScreenPermission = ScreenCaptureService.shared.hasScreenCapturePermission()
         hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        conflictedHotkeys = GlobalHotkeyManager.shared.failedActions
     }
 
     func requestMicPermission() {
@@ -92,6 +94,7 @@ final class SettingsViewModel: ObservableObject {
         if recordingAction != nil {
             recordingAction = nil
             GlobalHotkeyManager.shared.setPaused(false)
+            conflictedHotkeys = GlobalHotkeyManager.shared.failedActions
         }
     }
 
@@ -120,9 +123,10 @@ final class SettingsViewModel: ObservableObject {
         isTesting = true
         testStatusMessage = nil
 
-        let modelToTest = settings.textModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? settings.visionModel
-            : settings.textModel
+        let modelToTest = LLMClient.effectiveTextModel(
+            textModel: settings.textModel,
+            visionModel: settings.visionModel
+        )
         let config = LLMRequestConfig(
             baseURL: settings.baseURL,
             apiKey: settings.apiKey,
@@ -135,7 +139,7 @@ final class SettingsViewModel: ObservableObject {
                 let reply = try await LLMClient.shared.testConnection(config: config)
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
                 testSucceeded = true
-                testStatusMessage = "连接成功 (\(ms)ms)：\(reply.prefix(30))"
+                testStatusMessage = "连接成功 · \(modelToTest) (\(ms)ms)：\(reply.prefix(30))"
             } catch {
                 testSucceeded = false
                 testStatusMessage = error.localizedDescription
@@ -443,26 +447,29 @@ struct SettingsView: View {
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
-                    Button("⌥ A/O/T/P/V/R") {
+                    Button("⌥ A/O/T/P/V/R/L") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.optionLetters)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌥A / ⌥O / ⌥T / ⌥P / ⌥V / ⌥R"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌥A / ⌥O / ⌥T / ⌥P / ⌥V / ⌥R / ⌥L"
+                        DispatchQueue.main.async { viewModel.refreshPermission() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("⌘⇧ 1~6") {
+                    Button("⌘⇧ 1~7") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.commandShiftNumbers)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌘⇧1 ~ ⌘⇧6"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌘⇧1 ~ ⌘⇧7"
+                        DispatchQueue.main.async { viewModel.refreshPermission() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("⌃⇧ A/O/T/P/V/R") {
+                    Button("⌃⇧ A~L") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.controlShiftLetters)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌃⇧A / ⌃⇧O / ⌃⇧T / ⌃⇧P / ⌃⇧V / ⌃⇧R"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌃⇧A / ⌃⇧O / ⌃⇧T / ⌃⇧P / ⌃⇧V / ⌃⇧R / ⌃⇧L"
+                        DispatchQueue.main.async { viewModel.refreshPermission() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -516,9 +523,20 @@ struct SettingsView: View {
     private func hotkeyRow(for action: GlobalHotkeyAction) -> some View {
         let isRecording = viewModel.recordingAction == action
         let binding = settings.hotkey(for: action)
+        let hasConflict = !isRecording && binding != nil && viewModel.conflictedHotkeys.contains(action)
 
         HStack {
             Text(action.title)
+            if hasConflict {
+                Text("已被占用")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.orange.opacity(0.14))
+                    .cornerRadius(4)
+                    .help("该快捷键可能与系统或其他软件冲突，建议重新录制一个组合")
+            }
             Spacer()
 
             Button(action: { viewModel.startRecording(for: action) }) {
