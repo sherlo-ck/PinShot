@@ -11,6 +11,7 @@ struct HotkeyBinding: Codable, Equatable, Hashable {
     static let defaultTranslate = HotkeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: UInt32(optionKey))
     static let defaultPin = HotkeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: UInt32(optionKey))
     static let defaultPinClipboard = HotkeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(optionKey))
+    static let defaultRecordScreen = HotkeyBinding(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(optionKey))
 
     var displayString: String {
         var parts = ""

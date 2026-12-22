@@ -7,6 +7,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
     case translate = 3
     case pin = 4
     case pinClipboard = 5
+    case recordScreen = 6
 
     var id: UInt32 { rawValue }
 
@@ -17,6 +18,7 @@ enum GlobalHotkeyAction: UInt32, CaseIterable, Identifiable {
         case .translate: return "快捷截图翻译"
         case .pin: return "快捷截图贴图"
         case .pinClipboard: return "贴图剪贴板内容（图片/文字）"
+        case .recordScreen: return "录制屏幕（区域/全屏）"
         }
     }
 }

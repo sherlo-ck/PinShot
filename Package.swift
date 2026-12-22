@@ -19,7 +19,13 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Vision"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("CoreImage")
+                .linkedFramework("CoreImage"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("AudioToolbox")
             ]
         )
     ]

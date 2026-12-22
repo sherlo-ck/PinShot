@@ -1,11 +1,15 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let captureController = CaptureOverlayController()
     private var aiResultControllers: [AIResultWindowController] = []
+    private var videoStudioControllers: [VideoStudioWindowController] = []
+    private var isRecordingScreen = false
+    private var recordingElapsedText = "00:00"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -14,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusItem()
         setupHotkeys()
         setupPinCallbacks()
+        setupRecordingCallbacks()
 
         NotificationCenter.default.addObserver(
             self,
@@ -96,6 +101,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let translateHint = settings.translateHotkey?.displayString ?? "未设置"
         let pinHint = settings.pinHotkey?.displayString ?? "未设置"
         let pinClipboardHint = settings.pinClipboardHotkey?.displayString ?? "未设置"
+        let recordHint = settings.recordScreenHotkey?.displayString ?? "未设置"
+
+        if isRecordingScreen {
+            let stopRecordItem = NSMenuItem(
+                title: "停止录屏并打开 AI 工坊  (\(recordingElapsedText))",
+                action: #selector(actionStopRecording),
+                keyEquivalent: ""
+            )
+            stopRecordItem.target = self
+            stopRecordItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
+            menu.addItem(stopRecordItem)
+            menu.addItem(.separator())
+        }
 
         let captureItem = NSMenuItem(
             title: "区域截图与标注  (\(captureHint))",
@@ -144,6 +162,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pinClipboardItem.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
         menu.addItem(pinClipboardItem)
 
+        menu.addItem(.separator())
+
+        let recordAreaItem = NSMenuItem(
+            title: "录制屏幕（区域/全屏）  (\(recordHint))",
+            action: #selector(actionRecordScreen),
+            keyEquivalent: ""
+        )
+        recordAreaItem.target = self
+        recordAreaItem.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: nil)
+        menu.addItem(recordAreaItem)
+
+        let recordFullItem = NSMenuItem(
+            title: "全屏录制",
+            action: #selector(actionRecordFullScreen),
+            keyEquivalent: ""
+        )
+        recordFullItem.target = self
+        recordFullItem.image = NSImage(systemSymbolName: "rectangle.inset.filled.and.person.filled", accessibilityDescription: nil)
+        menu.addItem(recordFullItem)
+
+        let toggleSysAudioItem = NSMenuItem(
+            title: "录屏时录制系统声音",
+            action: #selector(actionToggleRecordSystemAudio),
+            keyEquivalent: ""
+        )
+        toggleSysAudioItem.target = self
+        toggleSysAudioItem.state = settings.recordSystemAudio ? .on : .off
+        menu.addItem(toggleSysAudioItem)
+
+        let toggleMicItem = NSMenuItem(
+            title: "录屏时录制人声（麦克风）",
+            action: #selector(actionToggleRecordMic),
+            keyEquivalent: ""
+        )
+        toggleMicItem.target = self
+        toggleMicItem.state = settings.recordMicrophone ? .on : .off
+        menu.addItem(toggleMicItem)
+
+        let openVideoStudioItem = NSMenuItem(
+            title: "视频 AI 工坊（导入本地视频）...",
+            action: #selector(actionOpenLocalVideoStudio),
+            keyEquivalent: ""
+        )
+        openVideoStudioItem.target = self
+        openVideoStudioItem.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: nil)
+        menu.addItem(openVideoStudioItem)
+
         let pinCount = PinWindowManager.shared.activePinCount
         if pinCount > 0 {
             let closeAllPins = NSMenuItem(
@@ -189,9 +254,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.startCapture(mode: .pin)
             case .pinClipboard:
                 self?.actionPinClipboard()
+            case .recordScreen:
+                self?.actionRecordScreen()
             }
         }
         GlobalHotkeyManager.shared.register(from: AppSettings.shared)
+    }
+
+    private func setupRecordingCallbacks() {
+        RecordingCoordinator.shared.onStateChanged = { [weak self] recording, elapsed in
+            guard let self else { return }
+            self.isRecordingScreen = recording
+            self.recordingElapsedText = elapsed
+            self.updateStatusBarRecordingAppearance()
+        }
+        RecordingCoordinator.shared.onRecordingFinished = { [weak self] url in
+            self?.presentVideoStudio(for: url)
+        }
+    }
+
+    private func updateStatusBarRecordingAppearance() {
+        guard let button = statusItem.button else { return }
+        if isRecordingScreen {
+            let symbol = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "录制中")
+            let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
+            button.image = symbol?.withSymbolConfiguration(config)
+            button.title = " \(recordingElapsedText)"
+        } else {
+            button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "PinShot")
+            button.title = ""
+        }
     }
 
     private func setupPinCallbacks() {
@@ -233,6 +325,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func actionCloseAllPins() {
         PinWindowManager.shared.closeAll()
+    }
+
+    @objc private func actionRecordScreen() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            RecordingCoordinator.shared.beginSelection(startFullScreen: false)
+        }
+    }
+
+    @objc private func actionRecordFullScreen() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            RecordingCoordinator.shared.beginSelection(startFullScreen: true)
+        }
+    }
+
+    @objc private func actionStopRecording() {
+        RecordingCoordinator.shared.stopAndFinish()
+    }
+
+    @objc private func actionToggleRecordSystemAudio() {
+        AppSettings.shared.recordSystemAudio.toggle()
+    }
+
+    @objc private func actionToggleRecordMic() {
+        AppSettings.shared.recordMicrophone.toggle()
+    }
+
+    @objc private func actionOpenLocalVideoStudio() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            presentVideoStudio(for: url)
+        }
+    }
+
+    private func presentVideoStudio(for url: URL) {
+        let controller = VideoStudioWindowController(
+            videoURL: url,
+            onOpenSettings: {
+                SettingsWindowController.shared.show()
+            }
+        )
+        controller.onClosed = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.videoStudioControllers.removeAll { $0 === controller }
+        }
+        videoStudioControllers.append(controller)
+        controller.show()
     }
 
     @objc private func actionOpenSettings() {

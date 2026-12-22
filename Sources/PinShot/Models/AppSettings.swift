@@ -280,8 +280,20 @@ final class AppSettings: ObservableObject {
             NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
         }
     }
+    @Published var recordScreenHotkey: HotkeyBinding? {
+        didSet {
+            saveHotkey(recordScreenHotkey, forKey: "hotkey.recordScreen")
+            NotificationCenter.default.post(name: .pinShotHotkeysDidChange, object: nil)
+        }
+    }
     @Published var copyOCRAfterCapture: Bool {
         didSet { defaults.set(copyOCRAfterCapture, forKey: "ocr.autoCopy") }
+    }
+    @Published var recordSystemAudio: Bool {
+        didSet { defaults.set(recordSystemAudio, forKey: "recording.systemAudio") }
+    }
+    @Published var recordMicrophone: Bool {
+        didSet { defaults.set(recordMicrophone, forKey: "recording.microphone") }
     }
     @Published var cachedModels: [String] {
         didSet { defaults.set(cachedModels, forKey: "llm.cachedModels") }
@@ -315,7 +327,10 @@ final class AppSettings: ObservableObject {
         self.translateHotkey = Self.loadHotkey(from: defaults, key: "hotkey.translate", defaultValue: .defaultTranslate)
         self.pinHotkey = Self.loadHotkey(from: defaults, key: "hotkey.pin", defaultValue: .defaultPin)
         self.pinClipboardHotkey = Self.loadHotkey(from: defaults, key: "hotkey.pinClipboard", defaultValue: .defaultPinClipboard)
+        self.recordScreenHotkey = Self.loadHotkey(from: defaults, key: "hotkey.recordScreen", defaultValue: .defaultRecordScreen)
         self.copyOCRAfterCapture = defaults.object(forKey: "ocr.autoCopy") as? Bool ?? false
+        self.recordSystemAudio = defaults.object(forKey: "recording.systemAudio") as? Bool ?? true
+        self.recordMicrophone = defaults.object(forKey: "recording.microphone") as? Bool ?? true
         self.cachedModels = defaults.stringArray(forKey: "llm.cachedModels") ?? []
     }
 
@@ -348,6 +363,7 @@ final class AppSettings: ObservableObject {
             translateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: UInt32(optionKey))
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: UInt32(optionKey))
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: UInt32(optionKey))
+            recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: UInt32(optionKey))
         case .commandShiftNumbers:
             let mods = UInt32(cmdKey | shiftKey)
             captureHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_1), carbonModifiers: mods)
@@ -355,6 +371,7 @@ final class AppSettings: ObservableObject {
             translateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_3), carbonModifiers: mods)
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_4), carbonModifiers: mods)
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_5), carbonModifiers: mods)
+            recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_6), carbonModifiers: mods)
         case .controlShiftLetters:
             let mods = UInt32(controlKey | shiftKey)
             captureHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_A), carbonModifiers: mods)
@@ -362,6 +379,7 @@ final class AppSettings: ObservableObject {
             translateHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_T), carbonModifiers: mods)
             pinHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_P), carbonModifiers: mods)
             pinClipboardHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_V), carbonModifiers: mods)
+            recordScreenHotkey = HotkeyBinding(keyCode: UInt32(kVK_ANSI_R), carbonModifiers: mods)
         }
     }
 
@@ -373,6 +391,7 @@ final class AppSettings: ObservableObject {
             if action != .translate && translateHotkey == binding { translateHotkey = nil }
             if action != .pin && pinHotkey == binding { pinHotkey = nil }
             if action != .pinClipboard && pinClipboardHotkey == binding { pinClipboardHotkey = nil }
+            if action != .recordScreen && recordScreenHotkey == binding { recordScreenHotkey = nil }
         }
         switch action {
         case .capture: captureHotkey = binding
@@ -380,6 +399,7 @@ final class AppSettings: ObservableObject {
         case .translate: translateHotkey = binding
         case .pin: pinHotkey = binding
         case .pinClipboard: pinClipboardHotkey = binding
+        case .recordScreen: recordScreenHotkey = binding
         }
     }
 
@@ -390,6 +410,7 @@ final class AppSettings: ObservableObject {
         case .translate: return translateHotkey
         case .pin: return pinHotkey
         case .pinClipboard: return pinClipboardHotkey
+        case .recordScreen: return recordScreenHotkey
         }
     }
 

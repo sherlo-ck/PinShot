@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import SwiftUI
 
@@ -9,6 +10,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var testStatusMessage: String?
     @Published var testSucceeded = false
     @Published var hasScreenPermission = ScreenCaptureService.shared.hasScreenCapturePermission()
+    @Published var hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     @Published var recordingAction: GlobalHotkeyAction?
     @Published var hotkeyHintMessage: String?
 
@@ -16,6 +18,14 @@ final class SettingsViewModel: ObservableObject {
 
     func refreshPermission() {
         hasScreenPermission = ScreenCaptureService.shared.hasScreenCapturePermission()
+        hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
+    func requestMicPermission() {
+        Task { @MainActor in
+            _ = await ScreenRecorderEngine.requestMicrophonePermissionIfNeeded()
+            refreshPermission()
+        }
     }
 
     func startRecording(for action: GlobalHotkeyAction) {
@@ -433,26 +443,26 @@ struct SettingsView: View {
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
-                    Button("⌥ A/O/T/P/V") {
+                    Button("⌥ A/O/T/P/V/R") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.optionLetters)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌥A / ⌥O / ⌥T / ⌥P / ⌥V"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌥A / ⌥O / ⌥T / ⌥P / ⌥V / ⌥R"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("⌘⇧ 1~5") {
+                    Button("⌘⇧ 1~6") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.commandShiftNumbers)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌘⇧1 ~ ⌘⇧5"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌘⇧1 ~ ⌘⇧6"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("⌃⇧ A/O/T/P/V") {
+                    Button("⌃⇧ A/O/T/P/V/R") {
                         viewModel.stopRecording()
                         settings.applyHotkeyPreset(.controlShiftLetters)
-                        viewModel.hotkeyHintMessage = "已应用预设：⌃⇧A / ⌃⇧O / ⌃⇧T / ⌃⇧P / ⌃⇧V"
+                        viewModel.hotkeyHintMessage = "已应用预设：⌃⇧A / ⌃⇧O / ⌃⇧T / ⌃⇧P / ⌃⇧V / ⌃⇧R"
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -468,13 +478,30 @@ struct SettingsView: View {
                 HStack {
                     Image(systemName: viewModel.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(viewModel.hasScreenPermission ? .green : .orange)
-                    Text(viewModel.hasScreenPermission ? "「屏幕录制」权限已授予" : "尚未授予「屏幕录制」权限（截图必需）")
+                    Text(viewModel.hasScreenPermission ? "「屏幕录制」权限已授予" : "尚未授予「屏幕录制」权限（截图/录屏必需）")
                     Spacer()
                     Button("刷新状态") {
                         viewModel.refreshPermission()
                     }
                     Button("打开系统设置") {
                         ScreenCaptureService.shared.openScreenRecordingSettings()
+                    }
+                }
+
+                HStack {
+                    Image(systemName: viewModel.hasMicPermission ? "checkmark.circle.fill" : "mic.slash.fill")
+                        .foregroundColor(viewModel.hasMicPermission ? .green : .orange)
+                    Text(viewModel.hasMicPermission ? "「麦克风」权限已授予（录屏人声）" : "尚未授予「麦克风」权限（录屏收录人声需要）")
+                    Spacer()
+                    if !viewModel.hasMicPermission {
+                        Button("请求授权") {
+                            viewModel.requestMicPermission()
+                        }
+                    }
+                    Button("隐私设置") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
                 }
             }

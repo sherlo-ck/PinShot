@@ -154,6 +154,36 @@ final class LLMClient {
         return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
     }
 
+    func streamMultiImageVisionChat(
+        config: LLMRequestConfig,
+        images: [NSImage],
+        prompt: String,
+        maxDimension: CGFloat = 1024,
+        onChunk: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        var contentItems: [[String: Any]] = [
+            ["type": "text", "text": prompt]
+        ]
+        for image in images {
+            if let dataURL = ImageExportHelper.jpegBase64ForLLM(from: image, maxDimension: maxDimension, quality: 0.78) {
+                contentItems.append([
+                    "type": "image_url",
+                    "image_url": ["url": dataURL]
+                ])
+            }
+        }
+        guard contentItems.count > 1 else {
+            throw LLMError.imageEncodingFailed
+        }
+        let messages: [[String: Any]] = [
+            [
+                "role": "user",
+                "content": contentItems
+            ]
+        ]
+        return try await streamCompletion(config: config, messages: messages, onChunk: onChunk)
+    }
+
     func streamTextChat(
         config: LLMRequestConfig,
         systemPrompt: String? = nil,
